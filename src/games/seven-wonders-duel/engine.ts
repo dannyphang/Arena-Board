@@ -869,6 +869,10 @@ export function processSWDAction(state: SWDGameState, playerId: string, action: 
 
     if (grantsExtraTurn) {
       nextState.actionLog.push(`⚡ Play Again! ${player.name} takes an immediate extra turn.`);
+      // If no cards left, can't take the extra turn — advance the age normally
+      if (nextState.draftPool.filter((c) => !c.isTaken).length === 0) {
+        return advanceTurnOrAge(nextState);
+      }
       // Active player stays the same!
       return nextState;
     }
@@ -910,6 +914,9 @@ export function processSWDAction(state: SWDGameState, playerId: string, action: 
 
     if (nextState.extraTurn) {
       nextState.extraTurn = false;
+      if (nextState.draftPool.filter((c) => !c.isTaken).length === 0) {
+        return advanceTurnOrAge(nextState);
+      }
       return nextState;
     }
 
@@ -951,6 +958,9 @@ export function processSWDAction(state: SWDGameState, playerId: string, action: 
 
     if (nextState.extraTurn) {
       nextState.extraTurn = false;
+      if (nextState.draftPool.filter((c) => !c.isTaken).length === 0) {
+        return advanceTurnOrAge(nextState);
+      }
       return nextState;
     }
 
@@ -978,6 +988,9 @@ export function processSWDAction(state: SWDGameState, playerId: string, action: 
 
     if (nextState.extraTurn) {
       nextState.extraTurn = false;
+      if (nextState.draftPool.filter((c) => !c.isTaken).length === 0) {
+        return advanceTurnOrAge(nextState);
+      }
       return nextState;
     }
 

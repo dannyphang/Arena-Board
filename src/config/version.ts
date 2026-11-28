@@ -14,14 +14,22 @@ export interface AppVersionInfo {
 }
 
 export const APP_VERSION_INFO: AppVersionInfo = {
-  version: 'v1.6.3',
-  releaseDate: '2026-10-01 06:34 UTC',
-  buildId: 'bld-20261001063407-v163',
+  version: 'v1.6.4',
+  releaseDate: '2026-11-28 12:14 UTC',
+  buildId: 'bld-20261128121444-v164',
   environment: typeof window !== 'undefined' ? window.location.hostname : 'production',
   latestPrompt: "Add 7 Wonders - Duel with official spritesheets, draft pyramid, military track, and solo/multiplayer arena",
   promptDescription:
     "Added 7 Wonders - Duel with official spritesheets, draft pyramid, military track, and solo/multiplayer arena",
   changeLog: [
+    {
+      version: 'v1.6.4',
+      date: '2026-11-28',
+      prompt: "fix: advance age when an extra turn is granted with no cards left",
+      highlights: [
+        "fix: advance age when an extra turn is granted with no cards left\n\nCo-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+      ],
+    },
     {
       version: 'v1.6.3',
       date: '2026-10-01',
