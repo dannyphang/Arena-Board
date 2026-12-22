@@ -287,6 +287,42 @@ export const Dashboard: React.FC<DashboardProps> = ({
             </div>
           </div>
 
+          {/* Game 6: RGB LED Strip (own page, phone controller via Firebase) */}
+          <a
+            href="/rgb"
+            onClick={() => sounds.playPop()}
+            className="p-5 rounded-2xl border transition-all cursor-pointer relative overflow-hidden flex flex-col justify-between bg-slate-900/80 border-slate-800 hover:border-amber-400 hover:bg-slate-900 hover:shadow-xl hover:shadow-amber-500/10 group"
+          >
+            <div className="flex items-start justify-between mb-3">
+              <div className="w-12 h-12 rounded-2xl bg-slate-950 border border-slate-700 flex items-center justify-center gap-1 group-hover:scale-105 transition">
+                <span className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-[0_0_8px_#ef4444]" />
+                <span className="w-2.5 h-2.5 rounded-full bg-green-400 shadow-[0_0_8px_#4ade80]" />
+                <span className="w-2.5 h-2.5 rounded-full bg-blue-500 shadow-[0_0_8px_#3b82f6]" />
+              </div>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                New
+              </span>
+            </div>
+
+            <div>
+              <h3 className="font-extrabold text-base text-slate-100 mb-1 font-['Fredoka'] group-hover:text-amber-300 transition">
+                RGB LED Strip
+              </h3>
+              <p className="text-xs text-slate-400 leading-relaxed mb-3">
+                1D arcade shooter. Blast incoming lights with the matching colour, using your phone as the controller.
+              </p>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-slate-400 pt-3 border-t border-slate-800/80">
+              <span className="flex items-center gap-1 font-semibold text-amber-400">
+                <Gamepad2 className="w-3.5 h-3.5" /> Solo · Phone
+              </span>
+              <span className="flex items-center gap-1">
+                <Clock className="w-3.5 h-3.5" /> ~3 mins
+              </span>
+            </div>
+          </a>
+
         </div>
       </section>
 
