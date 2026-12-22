@@ -14,16 +14,18 @@ This is a full-stack web application built with React, Vite, Express, and Socket
 ### Prerequisites
 
 - Node.js (v18 or higher)
-- npm or bun
+- npm
 
 ### Installation
 
 1. Clone the repository
 2. Install dependencies:
    ```bash
-   npm install --legacy-peer-deps
-   # or
-   bun install
+   npm install
+   ```
+   (`.npmrc` sets `legacy-peer-deps`, so no extra flags are needed.)
+   ```bash
+   cp .env.example .env.local   # then fill in the VITE_FIREBASE_* values
    ```
 
 ### Running the Project
@@ -32,8 +34,6 @@ To start the development server, which serves both the API and the Vite frontend
 
 ```bash
 npm run dev
-# or
-bun run dev
 ```
 
 The application will be available at `http://localhost:3000`.
