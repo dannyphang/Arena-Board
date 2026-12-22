@@ -46,6 +46,9 @@ export function playEvents(events: GameEvent[], muted: boolean) {
       case 'strip':
         tone(660, 0.07, 'triangle', 0.06);
         break;
+      case 'attack':
+        tone(220, 0.25, 'square', 0.05, 880);
+        break;
       case 'wrong':
         tone(160, 0.15, 'sawtooth', 0.05, 90);
         break;

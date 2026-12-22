@@ -12,12 +12,15 @@ import {
   sendCommand,
   sendShot,
   startPinging,
+  type PlayerStanding,
   type RoomState,
 } from '../../games/rgb-led-strip/room';
 import { isFirebaseConfigured } from '../../services/firebase';
 
 const NAME_KEY = 'arenaboard_rgb_name';
 const PHONE_BEST_KEY = 'arenaboard_rgb_phone_best';
+const PHONE_RACE_BEST_KEY = 'arenaboard_rgb_phone_race_best';
+const PHONE_BATTLE_BEST_KEY = 'arenaboard_rgb_phone_battle_best';
 const PURPLE = '#46178F';
 const DEEP = '#2a0d5c';
 
@@ -57,7 +60,8 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
   const [editingCode, setEditingCode] = useState(!initialCode);
   const [name, setName] = useState(defaultName);
   const [session, setSession] = useState<Session | null>(null);
-  const [joined, setJoined] = useState(false);
+  const [uid, setUid] = useState<string | null>(null); // set once joined
+  const joined = uid !== null;
   const [notice, setNotice] = useState<string | null>(null);
   const [room, setRoom] = useState<RoomState | null>(null);
   const [ping, setPing] = useState<number | null>(null);
@@ -111,14 +115,14 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
     let cleanup: (() => void) | null = null;
     const { code: c, name: n } = session;
     joinRoom(c, n)
-      .then((ok) => {
+      .then((myUid) => {
         if (cancelled) return;
-        if (!ok) {
+        if (!myUid) {
           setNotice(`Room ${c} wasn't found. Check the code on the big screen.`);
           setSession(null);
           return;
         }
-        setJoined(true);
+        setUid(myUid);
         setNotice(null);
         const stopPing = startPinging(c, setPing);
         const offState = listenRoomState(c, (state) => {
@@ -143,22 +147,29 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
       cancelled = true;
       cleanup?.();
       leaveRoom(c);
-      setJoined(false);
+      setUid(null);
       setRoom(null);
       setPing(null);
     };
   }, [session]);
 
-  // Track a per-phone best score.
+  const battle = room?.mode === 'battle';
+  const versus = battle || room?.mode === 'race'; // everyone has their own score
+  const me = (versus && uid && room?.players?.[uid]) || null;
+  const playerCount = Object.keys(room?.players ?? {}).length;
+
+  // Track a per-phone best score, kept separately for each mode.
   useEffect(() => {
     const status = room?.status ?? null;
     if (status === 'over' && lastStatus.current !== 'over' && room) {
-      const best = Number(localStorage.getItem(PHONE_BEST_KEY) || 0);
-      setNewBest(room.score > best && room.score > 0);
-      if (room.score > best) localStorage.setItem(PHONE_BEST_KEY, String(room.score));
+      const key = battle ? PHONE_BATTLE_BEST_KEY : versus ? PHONE_RACE_BEST_KEY : PHONE_BEST_KEY;
+      const score = versus ? me?.score ?? 0 : room.score;
+      const best = Number(localStorage.getItem(key) || 0);
+      setNewBest(score > best);
+      if (score > best) localStorage.setItem(key, String(score));
     }
     lastStatus.current = status;
-  }, [room]);
+  }, [room, battle, versus, me]);
 
   const join = (e: React.FormEvent) => {
     e.preventDefault();
@@ -201,7 +212,7 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
   };
 
   // ---------- Join form ----------
-  if (!session || !joined) {
+  if (!session || !uid) {
     const connecting = Boolean(session) && !joined;
     const codeOk = normalizeCode(code).length === 4;
     const nameOk = cleanName(name).length > 0;
@@ -258,6 +269,8 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
 
   const status = room?.status ?? 'ready';
   const playing = status === 'playing';
+  const out = me?.lives === 0; // knocked out while the battle goes on
+  const combo = versus ? me?.combo : room?.combo;
 
   return (
     <Shell bg={playing ? DEEP : PURPLE}>
@@ -268,13 +281,15 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
           center={
             playing ? (
               <div className="flex items-center gap-2">
-                <Lives lives={room?.lives ?? 3} />
+                {(me || !versus) && <Lives lives={me?.lives ?? room?.lives ?? 3} />}
                 <span className="rounded-full bg-white/20 px-3 py-0.5 font-bold text-lg tabular-nums">
-                  {(room?.score ?? 0).toLocaleString()}
+                  {versus && !me ? 'Watching' : (me?.score ?? room?.score ?? 0).toLocaleString()}
                 </span>
+                {me && <ScorePop score={me.score} />}
                 <span className="hidden landscape:inline text-sm text-white/80">
                   Lv {room?.level ?? 1}
-                  {room?.combo ? ` · x${room.combo}` : ''}
+                  {me && ` · ${ordinal(me.rank)} of ${playerCount}`}
+                  {combo ? ` · x${combo}` : ''}
                 </span>
               </div>
             ) : (
@@ -288,15 +303,25 @@ export const RgbController: React.FC<{ initialCode?: string }> = ({ initialCode 
         {playing && (
           <div className="flex justify-between px-4 pb-1 text-sm text-white/80 landscape:hidden">
             <span>Level {room?.level ?? 1}</span>
-            <span>{room?.combo ? `Combo x${room.combo}` : '\u00a0'}</span>
+            {me && (
+              <span className="flex items-center gap-1.5 font-bold text-white">
+                <span className="w-2.5 h-2.5 rounded-full" style={{ background: me.tint }} />
+                {ordinal(me.rank)} of {playerCount}
+              </span>
+            )}
+            <span>{combo ? `Combo x${combo}` : '\u00a0'}</span>
           </div>
         )}
 
-        {playing ? (
-          <FirePad code={session.code} />
+        {playing && versus && (!me || out) ? (
+          <Spectating out={out} players={Object.values(room?.players ?? {})} />
+        ) : playing ? (
+          <FirePad code={session.code} uid={uid} />
         ) : status === 'over' && room ? (
           <GameOver
             room={room}
+            me={me}
+            playerCount={playerCount}
             newBest={newBest}
             onAgain={() => command('start')}
             onQuit={openQuit}
@@ -440,24 +465,92 @@ const Lobby: React.FC<{ paused: boolean; note: string | null; name: string; onSt
   </div>
 );
 
-const GameOver: React.FC<{ room: RoomState; newBest: boolean; onAgain: () => void; onQuit: () => void }> = ({
+function ordinal(n: number): string {
+  const suffix = n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] ?? 'th';
+  return `${n}${suffix}`;
+}
+
+/** Briefly shows how much the player's score just changed. */
+const ScorePop: React.FC<{ score: number }> = ({ score }) => {
+  const prev = useRef(score);
+  const [pop, setPop] = useState<{ diff: number; id: number } | null>(null);
+  useEffect(() => {
+    const diff = score - prev.current;
+    prev.current = score;
+    if (!diff) return;
+    setPop((p) => ({ diff, id: (p?.id ?? 0) + 1 }));
+    const timer = setTimeout(() => setPop(null), 700);
+    return () => clearTimeout(timer);
+  }, [score]);
+  // Fixed width so the bar doesn't shift when a pop appears.
+  return (
+    <span className="w-11 text-sm font-bold tabular-nums" aria-hidden>
+      {pop && (
+        <span key={pop.id} className={pop.diff > 0 ? 'text-yellow-300' : 'text-red-300'}>
+          {pop.diff > 0 ? `+${pop.diff}` : pop.diff}
+        </span>
+      )}
+    </span>
+  );
+};
+
+/** Shown to anyone who joins midway, or is knocked out of a battle. */
+const Spectating: React.FC<{ out: boolean; players: PlayerStanding[] }> = ({ out, players }) => (
+  <div className="flex-1 min-h-0 flex flex-col items-center justify-center gap-5 p-6 landscape:flex-row landscape:gap-10 landscape:py-2">
+    <div className="text-center">
+      <p className="text-2xl font-bold">{out ? "You're out" : "You're in the next game"}</p>
+      <p className="text-white/80">{out ? 'Watch the big screen to see who wins' : 'This one has already started'}</p>
+    </div>
+    <ol className="w-full max-w-xs space-y-1.5 overflow-y-auto">
+      {[...players]
+        .sort((a, b) => a.rank - b.rank)
+        .map((p, i) => (
+          <li key={i} className="flex items-center gap-2 rounded-xl bg-white/15 px-3 py-2">
+            <span className="font-bold tabular-nums">{p.rank}</span>
+            <span className="w-2.5 h-2.5 rounded-full shrink-0" style={{ background: p.tint }} />
+            <span className="truncate">{p.name}</span>
+            <span className="ml-auto font-bold tabular-nums">{p.score.toLocaleString()}</span>
+          </li>
+        ))}
+    </ol>
+  </div>
+);
+
+const GameOver: React.FC<{
+  room: RoomState;
+  me: PlayerStanding | null; // this phone's result, in a race or battle it took part in
+  playerCount: number;
+  newBest: boolean;
+  onAgain: () => void;
+  onQuit: () => void;
+}> = ({
   room,
+  me,
+  playerCount,
   newBest,
   onAgain,
   onQuit,
 }) => (
   <div className="flex-1 flex flex-col items-center justify-center gap-6 p-6 landscape:flex-row landscape:justify-around landscape:py-2">
     <div className="flex flex-col items-center gap-2 text-center">
-      <p className="text-white/80 text-lg">Game over</p>
-      <p className="text-6xl landscape:text-5xl font-bold tabular-nums">{room.score.toLocaleString()}</p>
+      <p className={me ? 'text-3xl font-bold' : 'text-white/80 text-lg'}>
+        {!me
+          ? 'Game over'
+          : me.rank === 1 && (me.score > 0 || me.lives !== undefined) && playerCount > 1
+            ? 'You win!'
+            : `${ordinal(me.rank)} of ${playerCount}`}
+      </p>
+      {(me || room.mode === 'coop') && (
+        <p className="text-6xl landscape:text-5xl font-bold tabular-nums">{(me ?? room).score.toLocaleString()}</p>
+      )}
       {newBest && <span className="rounded-full bg-yellow-400 text-yellow-950 px-3 py-0.5 text-sm font-bold">New best</span>}
       <div className="flex gap-3 mt-2">
         <div className="rounded-xl bg-white/15 px-4 py-2">
-          <p className="text-xl font-bold tabular-nums">{room.kills ?? 0}</p>
+          <p className="text-xl font-bold tabular-nums">{(me ?? room).kills ?? 0}</p>
           <p className="text-xs text-white/75">lights</p>
         </div>
         <div className="rounded-xl bg-white/15 px-4 py-2">
-          <p className="text-xl font-bold tabular-nums">x{room.bestCombo ?? 0}</p>
+          <p className="text-xl font-bold tabular-nums">x{(me ?? room).bestCombo ?? 0}</p>
           <p className="text-xs text-white/75">best combo</p>
         </div>
       </div>
@@ -473,9 +566,9 @@ const GameOver: React.FC<{ room: RoomState; newBest: boolean; onAgain: () => voi
   </div>
 );
 
-const FirePad: React.FC<{ code: string }> = ({ code }) => {
+const FirePad: React.FC<{ code: string; uid: string }> = ({ code, uid }) => {
   const [pressed, setPressed] = useState(0);
-  const chord = useMemo(() => createChordBuffer(CHORD_WINDOW_MS, (mask) => sendShot(code, mask)), [code]);
+  const chord = useMemo(() => createChordBuffer(CHORD_WINDOW_MS, (mask) => sendShot(code, uid, mask)), [code, uid]);
   useEffect(() => () => chord.dispose(), [chord]);
 
   return (

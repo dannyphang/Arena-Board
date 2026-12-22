@@ -1,18 +1,22 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
-import { ArrowLeft, Heart, Settings, Smartphone, Volume2, VolumeX, Zap } from 'lucide-react';
+import { ArrowLeft, Heart, Maximize2, Minimize2, Settings, Smartphone, Volume2, VolumeX, Zap } from 'lucide-react';
 import {
   B,
   COLOR_HEX,
   G,
   R,
   STRIP_LENGTH,
+  addPlayer,
   createGame,
   fire,
+  standings,
   startGame,
   tick,
   type GameEvent,
+  type GameMode,
   type GameState,
+  type Standing,
 } from '../../games/rgb-led-strip/engine';
 import { CHORD_WINDOW_MS, createChordBuffer } from '../../games/rgb-led-strip/chord';
 import { playEvents, unlockAudio } from '../../games/rgb-led-strip/sfx';
@@ -28,6 +32,9 @@ import {
   type RoomState,
 } from '../../games/rgb-led-strip/room';
 import { isFirebaseConfigured } from '../../services/firebase';
+import { BattleBoards } from './BattleBoards';
+import { drawBoard, drawCannon, prepareCanvas, recoilOf } from './battleDraw';
+import { Leaderboard, Podium, winnerText } from './RaceBoard';
 import { PING_WINDOW_MS, PLAYER_COLORS, PingGraph, type PingSeries } from './PingGraph';
 
 interface Hud {
@@ -38,6 +45,9 @@ interface Hud {
   combo: number;
   bestCombo: number;
   kills: number;
+  mode: GameMode;
+  players: Standing[];
+  playersKey: string; // changes whenever the standings do
 }
 
 const KEY_TO_COLOR: Record<string, number> = {
@@ -46,11 +56,37 @@ const KEY_TO_COLOR: Record<string, number> = {
   l: B, d: B, '3': B, arrowright: B,
 };
 
+const MODE_KEY = 'arenaboard_rgb_mode';
+const SCREEN_PLAYER = { id: 'screen', name: 'Big screen', tint: '#e2e8f0' }; // keyboard and on-screen buttons
+
+const MODES: Array<{ id: GameMode; label: string; hint: string }> = [
+  { id: 'coop', label: 'Team', hint: 'Everyone shares one score and one combo.' },
+  {
+    id: 'race',
+    label: 'Score Race',
+    hint: 'Same chain, separate scores. Whoever destroys a light gets its points. When the shared lives run out, the top score wins.',
+  },
+  {
+    id: 'battle',
+    label: 'Battle',
+    hint: 'Everyone defends their own strip. Every 5 in a row sends 2 lights to a random rival. Last player standing wins.',
+  },
+];
+
+const savedMode = (): GameMode => MODES.find((m) => m.id === localStorage.getItem(MODE_KEY))?.id ?? 'coop';
+
+// In a battle, joining late with a fresh strip would be an advantage.
+const BATTLE_JOIN_SECONDS = 10;
+
 const BEST_KEY = 'arenaboard_rgb_best';
 const PAUSE_ON_QUIT_KEY = 'arenaboard_rgb_pause_on_quit';
 
 function hudOf(s: GameState): Hud {
+  const players = standings(s);
   return {
+    mode: s.mode,
+    players,
+    playersKey: players.map((p) => `${p.id}:${p.rank}:${p.score}:${p.combo}:${p.kills}:${p.lives}`).join('|'),
     status: s.status,
     score: s.score,
     lives: s.lives,
@@ -64,6 +100,8 @@ function hudOf(s: GameState): Hud {
 function sameHud(a: Hud, b: Hud) {
   return (
     a.status === b.status &&
+    a.mode === b.mode &&
+    a.playersKey === b.playersKey &&
     a.score === b.score &&
     a.lives === b.lives &&
     a.level === b.level &&
@@ -73,17 +111,9 @@ function sameHud(a: Hud, b: Hud) {
 }
 
 function drawStrip(canvas: HTMLCanvasElement, state: GameState) {
-  const dpr = window.devicePixelRatio || 1;
-  const cssW = canvas.clientWidth;
-  const cssH = canvas.clientHeight;
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-  }
-  const c = canvas.getContext('2d');
-  if (!c) return;
-  c.setTransform(dpr, 0, 0, dpr, 0, 0);
-  c.clearRect(0, 0, cssW, cssH);
+  const prepared = prepareCanvas(canvas);
+  if (!prepared) return;
+  const { c, w: cssW, h: cssH } = prepared;
 
   const padX = 56;
   const midY = cssH / 2;
@@ -123,12 +153,20 @@ function drawStrip(canvas: HTMLCanvasElement, state: GameState) {
     // Short fading trail behind each shot
     const trail = c.createLinearGradient(xOf(Math.max(0, sh.pos - 3)), 0, xOf(sh.pos), 0);
     trail.addColorStop(0, 'rgba(0,0,0,0)');
-    trail.addColorStop(1, COLOR_HEX[sh.color]);
+    const tint = state.players.find((p) => p.id === sh.owner)?.tint; // race: trail shows who fired
+    trail.addColorStop(1, tint ?? COLOR_HEX[sh.color]);
     c.globalAlpha = 0.55;
     c.fillStyle = trail;
     c.fillRect(xOf(Math.max(0, sh.pos - 3)), midY - r * 0.35, xOf(sh.pos) - xOf(Math.max(0, sh.pos - 3)), r * 0.7);
     c.globalAlpha = 1;
     bead(sh.pos, sh.color, r * 0.7, r * 2.5);
+    if (tint) {
+      c.strokeStyle = tint;
+      c.lineWidth = 1.5;
+      c.beginPath();
+      c.arc(xOf(sh.pos), midY, r * 1.15, 0, Math.PI * 2);
+      c.stroke();
+    }
   }
   for (const e of state.enemies) bead(e.pos, e.color, r * 1.05, r * 3.5);
 
@@ -138,13 +176,13 @@ function drawStrip(canvas: HTMLCanvasElement, state: GameState) {
     const x = xOf(fx.pos);
     c.globalAlpha = 1 - t;
     if (fx.kind === 'burst') {
-      c.strokeStyle = COLOR_HEX[fx.color];
+      c.strokeStyle = fx.tint ?? COLOR_HEX[fx.color];
       c.lineWidth = 2;
       c.beginPath();
       c.arc(x, midY, r + t * r * 6, 0, Math.PI * 2);
       c.stroke();
     } else if (fx.kind === 'strip') {
-      c.strokeStyle = COLOR_HEX[fx.color];
+      c.strokeStyle = fx.tint ?? COLOR_HEX[fx.color];
       c.lineWidth = 1.5;
       c.beginPath();
       c.arc(x, midY, r + t * r * 3, 0, Math.PI * 2);
@@ -156,22 +194,29 @@ function drawStrip(canvas: HTMLCanvasElement, state: GameState) {
         c.fillRect(x + Math.cos(a) * t * r * 4, midY + Math.sin(a) * t * r * 4, 2, 2);
       }
     }
+    if (fx.tint && fx.points) {
+      c.fillStyle = fx.tint;
+      c.font = "700 16px Fredoka, sans-serif";
+      c.textAlign = 'center';
+      c.fillText(fx.points > 0 ? `+${fx.points}` : `${fx.points}`, x, midY - r * 3 - t * 22);
+    }
     c.globalAlpha = 1;
   }
 
-  // Base / cannon
-  c.fillStyle = state.breachFlash > 0 ? '#ff3b3b' : '#e2e8f0';
-  c.beginPath();
-  c.moveTo(12, midY - 14);
-  c.lineTo(36, midY);
-  c.lineTo(12, midY + 14);
-  c.closePath();
-  c.fill();
+  const lastShotAt = Math.max(state.lastShotAt, ...state.players.map((p) => p.lastShotAt));
+  drawCannon(c, 24, midY, 0, state.breachFlash > 0 ? '#ff3b3b' : '#e2e8f0', recoilOf(state.time, lastShotAt));
 }
 
 export const RgbScreen: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const gameRef = useRef<GameState>(createGame());
+  const boardCanvases = useRef(new Map<string, HTMLCanvasElement>());
+  const registerCanvas = useCallback((id: string, el: HTMLCanvasElement | null) => {
+    if (el) boardCanvases.current.set(id, el);
+    else boardCanvases.current.delete(id);
+  }, []);
+  const [gameOnly, setGameOnly] = useState(false);
+  const gameRef = useRef<GameState>(null!);
+  if (!gameRef.current) gameRef.current = createGame(savedMode());
   const mutedRef = useRef(false);
   const [hud, setHud] = useState<Hud>(() => hudOf(gameRef.current));
   const [muted, setMuted] = useState(false);
@@ -239,8 +284,13 @@ export const RgbScreen: React.FC = () => {
   }, []);
 
   const shoot = useCallback(
-    (mask: number) => {
-      emit(fire(gameRef.current, mask));
+    (mask: number, owner: string = SCREEN_PLAYER.id) => {
+      const g = gameRef.current;
+      // Playing on this computer joins the race or battle with the first shot.
+      if (owner === SCREEN_PLAYER.id && g.status === 'playing' && (g.mode !== 'battle' || g.time < BATTLE_JOIN_SECONDS)) {
+        addPlayer(g, SCREEN_PLAYER);
+      }
+      emit(fire(g, mask, owner));
     },
     [emit],
   );
@@ -252,8 +302,20 @@ export const RgbScreen: React.FC = () => {
     setPausedBy(null);
     setPauseNote(null);
     if (g.status === 'paused') g.status = 'playing';
-    else gameRef.current = startGame();
+    else {
+      const roster = controllersRef.current.map((p) => ({ id: p.uid, name: p.name, tint: colorFor(p.uid) }));
+      if (!roster.length) roster.push(SCREEN_PLAYER);
+      gameRef.current = startGame(g.mode, roster);
+    }
   }, []);
+
+  const inGame = hud.status === 'playing' || hud.status === 'paused';
+  const chooseMode = (mode: GameMode) => {
+    const { status } = gameRef.current;
+    if (status === 'playing' || status === 'paused') return;
+    localStorage.setItem(MODE_KEY, mode);
+    gameRef.current = createGame(mode);
+  };
 
   const handleCommand = useCallback(
     (cmd: ControllerCommand, name: string) => {
@@ -311,6 +373,10 @@ export const RgbScreen: React.FC = () => {
       const events = tick(gameRef.current, dt);
       if (events.length) emit(events);
       if (canvasRef.current) drawStrip(canvasRef.current, gameRef.current);
+      for (const board of gameRef.current.boards) {
+        const canvas = boardCanvases.current.get(board.id);
+        if (canvas) drawBoard(canvas, board);
+      }
       const next = hudOf(gameRef.current);
       if (!sameHud(next, lastHud)) {
         lastHud = next;
@@ -324,15 +390,15 @@ export const RgbScreen: React.FC = () => {
 
   // Save best score on game over
   useEffect(() => {
-    if (hud.status === 'over' && hud.score > best) {
+    if (hud.mode === 'coop' && hud.status === 'over' && hud.score > best) {
       setBest(hud.score);
       localStorage.setItem(BEST_KEY, String(hud.score));
     }
-  }, [hud.status, hud.score, best]);
+  }, [hud.mode, hud.status, hud.score, best]);
 
   // Keyboard controls (chorded: press two keys together for a mixed colour)
   useEffect(() => {
-    const chord = createChordBuffer(CHORD_WINDOW_MS, shoot);
+    const chord = createChordBuffer(CHORD_WINDOW_MS, (mask) => shoot(mask));
     const onKey = (e: KeyboardEvent) => {
       if (e.repeat) return;
       const key = e.key.toLowerCase();
@@ -377,7 +443,7 @@ export const RgbScreen: React.FC = () => {
         unsubs.push(
           listenInputs(c, (input) => {
             if (input.kind === 'command') handleCommand(input.cmd, input.name);
-            else shoot(input.color);
+            else if (input.uid !== SCREEN_PLAYER.id) shoot(input.color, input.uid);
           }),
         );
         unsubs.push(listenControllers(c, setControllers));
@@ -407,6 +473,15 @@ export const RgbScreen: React.FC = () => {
       combo: hud.combo,
       kills: hud.kills,
       bestCombo: hud.bestCombo,
+      mode: hud.mode,
+      players: hud.players.length
+        ? Object.fromEntries(
+            hud.players.map(({ id, name, tint, rank, score, combo, bestCombo, kills, lives }) => [
+              id,
+              { name, tint, rank, score, combo, bestCombo, kills, ...(lives === undefined ? {} : { lives }) },
+            ]),
+          )
+        : null,
       pausedBy: hud.status === 'paused' ? pausedBy : null,
       pauseNote: hud.status === 'paused' ? pauseNote : null,
       pauseOnQuit,
@@ -420,7 +495,7 @@ export const RgbScreen: React.FC = () => {
     const wait = 250 - (Date.now() - lastPublish.current);
     if (wait <= 0) send();
     else pendingPublish.current = setTimeout(send, wait);
-  }, [code, hud.status, hud.score, hud.lives, hud.level, hud.combo, hud.kills, hud.bestCombo, pausedBy, pauseNote, pauseOnQuit]);
+  }, [code, hud.status, hud.score, hud.lives, hud.level, hud.combo, hud.kills, hud.bestCombo, hud.mode, hud.playersKey, pausedBy, pauseNote, pauseOnQuit]);
 
   const controllerUrl = code ? `${window.location.origin}/rgb/c/${code}` : '';
   const isLocalhost = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
@@ -437,6 +512,14 @@ export const RgbScreen: React.FC = () => {
     setMuted(mutedRef.current);
   };
 
+  const race = hud.mode === 'race';
+  const battle = hud.mode === 'battle';
+  const versus = race || battle;
+  const isConnected = (id: string) => id === SCREEN_PLAYER.id || controllers.some((c) => c.uid === id);
+  // Strips keep their seat while the standings change.
+  const seats = battle
+    ? gameRef.current.boards.flatMap((b) => hud.players.find((p) => p.id === b.id) ?? [])
+    : [];
   const buttons = [
     { bit: R, label: 'R', key: 'J', className: 'bg-red-500 shadow-red-500/50' },
     { bit: G, label: 'G', key: 'K', className: 'bg-green-500 shadow-green-500/50' },
@@ -445,7 +528,7 @@ export const RgbScreen: React.FC = () => {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="max-w-6xl mx-auto px-4 sm:px-6 py-4 flex items-center justify-between">
+      <header className={`${gameOnly ? '' : 'max-w-6xl'} mx-auto px-4 sm:px-6 py-4 flex items-center justify-between`}>
         <a href="/" className="flex items-center gap-2 text-sm text-slate-400 hover:text-amber-300 transition">
           <ArrowLeft className="w-4 h-4" /> Arena Board
         </a>
@@ -454,6 +537,18 @@ export const RgbScreen: React.FC = () => {
           <span className="text-green-400">G</span>
           <span className="text-blue-500">B</span> LED Strip
         </h1>
+        <div className="flex items-center gap-2">
+        <button
+          onClick={(e) => {
+            setGameOnly((v) => !v);
+            e.currentTarget.blur(); // so Space still starts the game
+          }}
+          aria-pressed={gameOnly}
+          className="flex items-center gap-2 px-3 h-9 rounded-xl border border-slate-800 text-sm font-semibold text-slate-300 hover:text-white"
+        >
+          {gameOnly ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          {gameOnly ? 'Show info' : 'Game only'}
+        </button>
         <button
           onClick={toggleMute}
           className="p-2 rounded-xl border border-slate-800 text-slate-400 hover:text-slate-100"
@@ -461,15 +556,35 @@ export const RgbScreen: React.FC = () => {
         >
           {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
         </button>
+        </div>
       </header>
 
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 pb-10 space-y-6">
+      <main className={`${gameOnly ? '' : 'max-w-6xl'} mx-auto px-4 sm:px-6 pb-10 space-y-6`}>
         {/* HUD */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          <Stat label="Score" value={hud.score} />
-          <Stat label="Level" value={hud.level} />
-          <Stat label="Combo" value={hud.combo ? `x${hud.combo}` : '–'} />
-          <Stat label="Best" value={best} />
+        <div className={`grid grid-cols-2 ${battle ? 'sm:grid-cols-4' : 'sm:grid-cols-5'} gap-3`}>
+          {versus ? (
+            <>
+              <Stat label="Mode" value={<span className="font-['Fredoka'] text-base">{battle ? 'Battle' : 'Score Race'}</span>} />
+              <Stat label="Level" value={hud.level} />
+              {battle && inGame ? (
+                <Stat
+                  label="Still in"
+                  value={`${hud.players.filter((p) => p.lives).length}/${hud.players.length}`}
+                />
+              ) : (
+                <Stat label="Players" value={hud.status === 'ready' ? controllers.length : hud.players.length} />
+              )}
+              <Stat label="Lights" value={hud.kills} />
+            </>
+          ) : (
+            <>
+              <Stat label="Score" value={hud.score} />
+              <Stat label="Level" value={hud.level} />
+              <Stat label="Combo" value={hud.combo ? `x${hud.combo}` : '–'} />
+              <Stat label="Best" value={best} />
+            </>
+          )}
+          {!battle && (
           <div className="rounded-2xl border border-slate-800 bg-slate-900/70 px-4 py-3 flex items-center justify-between col-span-2 sm:col-span-1">
             <span className="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Lives</span>
             <span className="flex gap-1">
@@ -481,17 +596,24 @@ export const RgbScreen: React.FC = () => {
               ))}
             </span>
           </div>
+          )}
         </div>
 
         {/* Strip */}
         <div className="relative rounded-3xl border border-slate-800 bg-gradient-to-b from-slate-900 to-slate-950 p-2">
-          <canvas ref={canvasRef} className="w-full h-36 block" />
+          {!battle ? (
+            <canvas ref={canvasRef} className={`w-full block ${gameOnly ? 'h-72' : 'h-36'}`} />
+          ) : seats.length ? (
+            <BattleBoards players={seats} tall={gameOnly} isConnected={isConnected} registerCanvas={registerCanvas} />
+          ) : (
+            <div className="h-72" />
+          )}
           {hud.status !== 'playing' && (
             <div className="absolute inset-0 rounded-3xl bg-slate-950/75 backdrop-blur-sm flex flex-col items-center justify-center gap-3 text-center px-4">
               {hud.status === 'over' ? (
                 <>
-                  <p className="text-3xl font-black font-['Fredoka']">Game over</p>
-                  <p className="text-slate-300 text-sm">
+                  <p className="text-3xl font-black font-['Fredoka']">{versus ? winnerText(hud.players) : 'Game over'}</p>
+                  <p className={`text-slate-300 text-sm ${versus ? 'hidden' : ''}`}>
                     Score <b className="text-amber-300">{hud.score}</b> · {hud.kills} lights destroyed · best combo x
                     {hud.bestCombo}
                   </p>
@@ -507,7 +629,7 @@ export const RgbScreen: React.FC = () => {
                   </p>
                 </>
               ) : (
-                <p className="text-3xl font-black font-['Fredoka']">Defend the strip</p>
+                <p className="text-3xl font-black font-['Fredoka']">{battle ? 'Last one standing wins' : race ? 'Race for the top score' : 'Defend the strip'}</p>
               )}
               <button
                 onClick={start}
@@ -520,6 +642,15 @@ export const RgbScreen: React.FC = () => {
           )}
         </div>
 
+        {race && inGame && (
+          <Leaderboard
+            players={hud.players}
+            isConnected={isConnected}
+          />
+        )}
+        {versus && hud.status === 'over' && hud.players.length > 1 && <Podium players={hud.players} />}
+
+        {!gameOnly && (
         <div className="grid md:grid-cols-[1fr_320px] gap-6">
           {/* On-screen buttons + rules */}
           <div className="space-y-5">
@@ -554,6 +685,19 @@ export const RgbScreen: React.FC = () => {
                   white) appear from level 3. Press two buttons together to fire the mix, or shoot one channel at a time
                   to strip it away.
                 </li>
+                {battle && (
+                  <li>
+                    Battle: every strip gets the same colours in the same order. Destroy 5 in a row to send 2 extra lights
+                    to a random rival. Red bars beside your strip warn you {'\u2013'} the lights land 2.5 seconds later and
+                    push your chain closer. To play on this computer too, fire within the first 10 seconds.
+                  </li>
+                )}
+                {race && (
+                  <li>
+                    Score Race: your score and combo are your own. If a rival destroys the light you aimed at first, your
+                    late shot costs nothing. Anyone joining mid-race plays in the next one.
+                  </li>
+                )}
                 <li>Wrong colour costs points and pushes the light closer, so don't just mash.</li>
                 <li>Keyboard: J / K / L (or A / S / D) to shoot, Space to start.</li>
               </ul>
@@ -620,6 +764,32 @@ export const RgbScreen: React.FC = () => {
             <p className="font-bold flex items-center gap-2">
               <Settings className="w-4 h-4 text-amber-400" /> Settings
             </p>
+            <div className="space-y-1.5">
+              <p className="text-sm font-semibold">Game mode</p>
+              <div role="radiogroup" aria-label="Game mode" className="grid grid-cols-3 gap-1 rounded-xl bg-slate-950 p-1">
+                {MODES.map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={hud.mode === m.id}
+                    disabled={inGame}
+                    onClick={(e) => {
+                      chooseMode(m.id);
+                      e.currentTarget.blur(); // so Space starts the game
+                    }}
+                    className={`rounded-lg py-2 text-sm font-bold transition disabled:cursor-not-allowed ${
+                      hud.mode === m.id ? 'bg-amber-400 text-slate-950' : 'text-slate-300 hover:text-white disabled:opacity-40'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-xs text-slate-400">
+                {inGame ? 'You can change the mode after this game.' : MODES.find((m) => m.id === hud.mode)?.hint}
+              </p>
+            </div>
             <label className="flex items-start gap-3 cursor-pointer">
               <span className="flex-1">
                 <span className="block text-sm font-semibold text-slate-100">Pause game when anyone quits</span>
@@ -646,6 +816,7 @@ export const RgbScreen: React.FC = () => {
           </section>
           </div>
         </div>
+        )}
       </main>
     </div>
   );

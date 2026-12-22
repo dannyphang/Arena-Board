@@ -2,10 +2,10 @@
 //
 // rgbRooms/{code}
 //   createdAt     server timestamp
-//   state         { status, score, lives, level }   written by the screen, shown on phones
+//   state         { status, score, lives, level, mode, players? }   written by the screen, shown on phones
 //   controllers   { [uid]: { name, ping } }         presence, display name and last ping; removed on disconnect
 //   ping / pong   { [uid]: id }                     phone writes ping, screen echoes it to pong (RTT)
-//   inputs        { [pushId]: { c, cmd? } }          written by phones, consumed + deleted by the screen
+//   inputs        { [pushId]: { u, c } or { cmd, n } }  written by phones, consumed + deleted by the screen
 //
 // The screen removes the whole room when it disconnects.
 
@@ -22,6 +22,19 @@ import {
   set,
 } from 'firebase/database';
 import { ensureAuth, getDb } from '../../services/firebase';
+import type { GameMode } from './engine';
+
+/** One player's standing in a race or battle, as shown on phones. */
+export interface PlayerStanding {
+  name: string;
+  tint: string;
+  rank: number;
+  score: number;
+  combo: number;
+  bestCombo: number;
+  kills: number;
+  lives?: number; // battle only; 0 = out
+}
 
 export interface RoomState {
   status: 'ready' | 'playing' | 'paused' | 'over';
@@ -31,6 +44,9 @@ export interface RoomState {
   combo?: number;
   kills?: number;
   bestCombo?: number;
+  mode?: GameMode;
+  /** Race or battle standings by phone uid. Someone who joined midway isn't listed until the next game. */
+  players?: Record<string, PlayerStanding> | null;
   /** Name of the player whose ✕ paused the game, if any. */
   pausedBy?: string | null;
   /** Why the game is paused, shown on phones (e.g. "Mei left the game"). */
@@ -42,7 +58,7 @@ export interface RoomState {
 export type ControllerCommand = 'start' | 'pause' | 'resume' | 'quit';
 
 export type ControllerInput =
-  | { kind: 'shot'; color: number }
+  | { kind: 'shot'; color: number; uid: string }
   | { kind: 'command'; cmd: ControllerCommand; name: string };
 
 const COMMANDS: ControllerCommand[] = ['start', 'pause', 'resume', 'quit'];
@@ -97,12 +113,12 @@ export function publishState(code: string, state: RoomState): Promise<void> {
 /** Calls onInput for each controller input, deleting it once read. Returns an unsubscribe function. */
 export function listenInputs(code: string, onInput: (input: ControllerInput) => void): () => void {
   return onChildAdded(ref(getDb(), `${roomPath(code)}/inputs`), (snap) => {
-    const val = snap.val() as { c?: number; cmd?: string; n?: string } | null;
+    const val = snap.val() as { c?: number; u?: string; cmd?: string; n?: string } | null;
     remove(snap.ref).catch(() => {});
     if (!val) return;
     if (val.cmd && (COMMANDS as string[]).includes(val.cmd)) {
       onInput({ kind: 'command', cmd: val.cmd as ControllerCommand, name: cleanName(val.n ?? '') || 'A player' });
-    } else if (typeof val.c === 'number') onInput({ kind: 'shot', color: val.c });
+    } else if (typeof val.c === 'number') onInput({ kind: 'shot', color: val.c, uid: String(val.u ?? '') });
   });
 }
 
@@ -144,17 +160,17 @@ export function answerPings(code: string): () => void {
 
 // ---------- Controller side ----------
 
-/** Joins a room as a controller. Resolves false if the room doesn't exist. */
-export async function joinRoom(code: string, name: string): Promise<boolean> {
+/** Joins a room as a controller. Resolves to this phone's uid, or null if the room doesn't exist. */
+export async function joinRoom(code: string, name: string): Promise<string | null> {
   const user = await ensureAuth();
   const db = getDb();
-  if (!(await get(ref(db, `${roomPath(code)}/createdAt`))).exists()) return false;
+  if (!(await get(ref(db, `${roomPath(code)}/createdAt`))).exists()) return null;
   const presenceRef = ref(db, `${roomPath(code)}/controllers/${user.uid}`);
   await onDisconnect(presenceRef).remove();
   await onDisconnect(ref(db, `${roomPath(code)}/ping/${user.uid}`)).remove();
   await onDisconnect(ref(db, `${roomPath(code)}/pong/${user.uid}`)).remove();
   await set(presenceRef, { name: cleanName(name) || 'Player', ping: -1 });
-  return true;
+  return user.uid;
 }
 
 export function leaveRoom(code: string): void {
@@ -209,8 +225,8 @@ export function startPinging(code: string, onPing: (ms: number) => void, interva
   };
 }
 
-export function sendShot(code: string, color: number): void {
-  push(ref(getDb(), `${roomPath(code)}/inputs`), { c: color }).catch(() => {});
+export function sendShot(code: string, uid: string, color: number): void {
+  push(ref(getDb(), `${roomPath(code)}/inputs`), { c: color, u: uid }).catch(() => {});
 }
 
 export function sendCommand(code: string, cmd: ControllerCommand, name: string): Promise<void> {
